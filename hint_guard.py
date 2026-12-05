@@ -65,6 +65,24 @@ class HintGuard:
                     self.open_until = self.clock() + 30
                 self.probe = False
 
+    def stats(self):
+        """Return sanitized runtime metrics for observability without exposing keys."""
+        with self.lock:
+            now = self.clock()
+            active_cache = sum(1 for expiry, _ in self.cache.values() if expiry > now)
+            recent_calls = sum(1 for ts in self.calls if ts > now - 60)
+            circuit_open = self.open_until is not None and now < self.open_until
+            return {
+                "cache_size": active_cache,
+                "cache_capacity": 256,
+                "active_requests": len(self.active),
+                "max_concurrency": 2,
+                "recent_calls_60s": recent_calls,
+                "rate_limit_60s": 6,
+                "consecutive_failures": self.failures,
+                "circuit_open": circuit_open,
+            }
+
 
 GUARD = HintGuard()
 

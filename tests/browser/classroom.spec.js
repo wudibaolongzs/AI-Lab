@@ -63,3 +63,27 @@ test('student explicitly submits a manual help request', async ({page}) => {
   await expect.poll(()=>submitted?.source).toBe('manual');
   expect(submitted.code).toBeUndefined();
 });
+
+test('student lab one-click help prefills classroom form without code', async ({page}) => {
+  await page.route('**/api/classroom/student', r => r.fulfill({json: {class_id: 'class-a', tasks: [], help: []}}));
+  await page.goto('/');
+  await expect(page.locator('#exercise-select')).toBeEnabled();
+  await page.locator('#run').click();
+  await expect(page.locator('#reveal')).toBeVisible();
+  await page.locator('#reveal').click();
+  await expect(page.locator('#hint-list li')).toHaveCount(1);
+  const href = await page.locator('#ask-teacher').getAttribute('href');
+  expect(href).toContain('/teacher#ask=1');
+  expect(href).toContain('exercise=average');
+  expect(href).not.toContain('def+average');
+  await page.locator('#ask-teacher').click();
+  await expect(page).toHaveURL(/\/teacher#ask=1/);
+  await expect(page.locator('#role')).toHaveValue('student');
+  await expect(page.locator('#status')).toContainText('average');
+  await login(page, 'student-token');
+  await expect(page.locator('#ask')).toBeVisible();
+  await expect(page.locator('#ask-exercise')).toHaveValue('average');
+  await expect(page.locator('#ask-submission')).toHaveValue('提交 #1');
+  await expect(page.locator('#ask-hint')).not.toHaveValue('');
+  await expect(page.locator('#ask-question')).toHaveValue(/计算列表平均值/);
+});

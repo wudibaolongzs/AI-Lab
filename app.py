@@ -19,7 +19,7 @@ import learning
 import classroom
 import teacher_materials
 
-from agentarts import get_hint
+from agentarts import get_hint, provider_status, recent_traces
 from exercise import EXERCISE, EXERCISES, check_submission
 
 
@@ -80,7 +80,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_request(self, code="-", size="-"):
         path = self.path.partition("?")[0]
-        route = path if path in {"/", "/healthz", "/api/exercise", "/api/exercises", "/api/check", "/api/hint", "/api/catalog", "/api/catalog/options"} else "unknown"
+        route = path if path in {"/", "/healthz", "/teacher", "/api/exercise", "/api/exercises", "/api/check", "/api/hint", "/api/catalog", "/api/catalog/options", "/api/system/status"} else "unknown"
         method = self.command if self.command in {"GET", "POST", "HEAD", "OPTIONS"} else "other"
         logging.getLogger("ict.access").info(json.dumps({"event": "access", "method": method, "route": route, "status": int(code) if isinstance(code, int) or str(code).isdigit() else 0}, separators=(",", ":")))
 
@@ -161,6 +161,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.OK, learning.challenge(query["exercise_id"][0]))
             except (ValueError, KeyError):
                 self.reject(HTTPStatus.BAD_REQUEST, "请选择有效练习。")
+            return
+        if path == "/api/system/status":
+            try:
+                local_count = sum(1 for e in EXERCISES.values() if e.get("engine") != "luogu_remote")
+                luogu_count = sum(1 for e in EXERCISES.values() if e.get("engine") == "luogu_remote")
+                reference_count = len(question_bank.reference_problems())
+                self.send_json(HTTPStatus.OK, {
+                    "ai": provider_status(),
+                    "catalog": {
+                        "local": local_count,
+                        "luogu": luogu_count,
+                        "reference": reference_count,
+                        "total": local_count + luogu_count + reference_count,
+                    },
+                    "recent_traces": recent_traces(),
+                })
+            except (ValueError, OSError):
+                self.reject(HTTPStatus.INTERNAL_SERVER_ERROR, "系统状态读取失败。")
             return
         if path == "/healthz":
             self.send_json(HTTPStatus.OK, {"status": "ok"})
@@ -281,6 +299,37 @@ class Handler(BaseHTTPRequestHandler):
         if is_hint:
             if result["status"] != "failed":
                 self.reject(HTTPStatus.CONFLICT, "只有测试未通过的有效提交可以获取提示。")
+                return
+            accept = self.headers.get("Accept", "").lower()
+            if "text/event-stream" in accept:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                stream_open = True
+
+                def send_sse(event_name, data):
+                    nonlocal stream_open
+                    if not stream_open:
+                        return
+                    chunk = f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False, allow_nan=False)}\n\n".encode("utf-8")
+                    try:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    except OSError:
+                        stream_open = False
+
+                hint_result = get_hint(
+                    exercise_id, result, level,
+                    on_progress=lambda step, label, elapsed_ms: send_sse(
+                        "progress", {"step": step, "label": label, "elapsed_ms": elapsed_ms}
+                    ),
+                )
+                send_sse("result", hint_result)
                 return
             result = get_hint(exercise_id, result, level)
         self.send_json(HTTPStatus.OK, result)

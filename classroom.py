@@ -16,7 +16,7 @@ def _config():
     db = os.environ.get('AI_CLASSROOM_DB', '')
     if not path or not db:
         raise ValueError('disabled')
-    config = json.loads(Path(path).read_text(encoding='utf-8'))
+    config = json.loads(Path(path).read_text(encoding='utf-8-sig'))
     classes = config['classes']
     if not isinstance(classes, dict) or not classes:
         raise ValueError('classes')
@@ -29,7 +29,7 @@ def _config():
         for role, student, token in entries:
             if not isinstance(student, str) or (role == 'student' and not student):
                 raise ValueError('student')
-            if not isinstance(token, str) or len(token) < 24 or not token.isascii() or any(c.isspace() for c in token) or token in seen:
+            if not isinstance(token, str) or len(token) < 6 or not token.isascii() or any(c.isspace() for c in token) or token in seen:
                 raise ValueError('credential')
             seen.add(token)
             identities.append((hashlib.sha256(token.encode()).digest(), class_id, role, student))
@@ -76,7 +76,7 @@ def dispatch(handler, payload=None):
         if hmac.compare_digest(expected, digest):
             identity = (class_id, role, student)
     if identity is None:
-        handler.reject(401, '凭证无效')
+        handler.reject(401, '专属凭证无效，请核对大小写并确认未多带空格后重试。')
         return True
     class_id, role, student = identity
     routes = {('GET', '/api/classroom/student'): 'student',
@@ -89,7 +89,7 @@ def dispatch(handler, payload=None):
         handler.reject(404, '接口不存在')
         return True
     if role != required:
-        handler.reject(403, '当前角色无权访问')
+        handler.reject(403, '当前角色无权访问：该凭证与所选身份（教师/学生）不匹配，请切换身份后重试。')
         return True
     try:
         if handler.command == 'POST' and not isinstance(payload, dict):

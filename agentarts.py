@@ -6,7 +6,9 @@ import logging
 import os
 import re
 import socket
+import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
@@ -48,7 +50,17 @@ _MAX_HINT_LENGTH = 240  # one sentence is enough to point at the next check
 _EXECUTION_ID = re.compile(r"[A-Za-z0-9_.:-]{1,100}")
 _SOLUTION = re.compile(r"```|\b(?:def|return)\s+|\bsum\s*\([^)]*\)\s*/\s*len\s*\(", re.I | re.ASCII)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_DEFAULT_CLOUD_EXERCISES = frozenset({"average", "sum", "count"})
+
+
+def _local_exercises():
+    """All locally gradable teaching exercises eligible for cloud hints (excludes remote Luogu catalog)."""
+    return frozenset(
+        exercise_id for exercise_id, item in EXERCISES.items()
+        if item.get("engine") != "luogu_remote"
+    )
+
+
+_DEFAULT_CLOUD_EXERCISES = _local_exercises()
 
 
 class InvalidEndpoint(ValueError):
@@ -75,11 +87,70 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 _OPENER = build_opener(_NoRedirect)
+_TRACE_LOCK = threading.Lock()
+_RECENT_TRACES = deque(maxlen=20)
 
 
-def _workflow_result(response, deadline):
+def _record_trace(entry):
+    with _TRACE_LOCK:
+        _RECENT_TRACES.appendleft(dict(entry))
+
+
+def recent_traces():
+    """Return recent sanitized hint telemetry entries, newest first."""
+    with _TRACE_LOCK:
+        return list(_RECENT_TRACES)
+
+
+def provider_status():
+    """Return sanitized cloud provider configuration and readiness status."""
+    provider = os.environ.get("AI_PROVIDER", "agentarts").strip().lower()
+    if provider == "tencent":
+        url = os.environ.get("TENCENT_API_URL", "").strip() or TENCENT_DEFAULT_URL
+        api_key = os.environ.get("TENCENT_API_KEY", "").strip()
+        model = os.environ.get("TENCENT_MODEL", "").strip()
+        configured = bool(url and api_key and model)
+    elif provider == "deepseek":
+        url = os.environ.get("DEEPSEEK_API_URL", "").strip() or DEEPSEEK_DEFAULT_URL
+        api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        model = os.environ.get("DEEPSEEK_MODEL", "").strip()
+        configured = bool(url and api_key and model)
+    elif provider == "agentarts":
+        url = os.environ.get("AGENTARTS_WORKFLOW_URL", "").strip()
+        api_key = os.environ.get("AGENTARTS_API_KEY", "").strip()
+        # Workflow model is chosen in the AgentArts console; default reflects the 2026-11-10 paired report.
+        model = os.environ.get("AGENTARTS_MODEL", "").strip() or "DeepSeek-V4.1-Flash-1017"
+        configured = bool(url and api_key)
+    else:
+        model = ""
+        configured = False
+    cloud = _cloud_exercises()
+    protection = os.environ.get("AI_HINT_PROTECTION", "0").strip() == "1"
+    return {
+        "provider": provider,
+        "configured": configured,
+        "model": model if configured else "",
+        "timeout_seconds": _TIMEOUT,
+        "protection_enabled": protection,
+        "cloud_exercises": sorted(cloud) if cloud is not None else [],
+        "cloud_exercises_valid": cloud is not None,
+        "guard": hint_guard.GUARD.stats(),
+    }
+
+
+def _workflow_result(response, deadline, on_progress=None):
     remaining = _MAX_STREAM_BYTES
     failure = None
+    nodes_seen = 0
+    hint_stage_sent = False
+
+    def emit(step, label):
+        if on_progress is not None:
+            try:
+                on_progress(step, label)
+            except Exception:
+                pass
+
     while remaining > 0:
         line = response.readline(remaining + 1)
         if time.monotonic() >= deadline:
@@ -92,13 +163,25 @@ def _workflow_result(response, deadline):
         event = json.loads(line[5:])
         if not isinstance(event, dict) or event.get("event") == "end":
             break
-        if event.get("event") in ("error", "exception"):
+        event_type = event.get("event")
+        if event_type in ("node_started", "node_finished"):
+            node_data = event.get("data") if isinstance(event.get("data"), dict) else {}
+            title = str(node_data.get("title") or node_data.get("node_name") or "")
+            if event_type == "node_started":
+                nodes_seen += 1
+            if not hint_stage_sent and ("教学" in title or "提示" in title or nodes_seen >= 2 or event_type == "node_finished"):
+                hint_stage_sent = True
+                emit("hint", "教学提示")
+            elif nodes_seen == 1 and event_type == "node_started":
+                emit("diagnose", "云端诊断")
+            continue
+        if event_type in ("error", "exception"):
             error_data = event.get("data")
             error_data = error_data if isinstance(error_data, dict) else {}
             failure = WorkflowFailure(error_data.get("error_code", error_data.get("code")),
                                       error_data.get("node_id"), error_data.get("execution_id"))
             continue
-        if event.get("event") != "workflow_finished":
+        if event_type != "workflow_finished":
             continue
         data = event.get("data")
         if not isinstance(data, dict):
@@ -117,6 +200,7 @@ def _workflow_result(response, deadline):
             execution_id = data.get("execution_id")
             if not isinstance(execution_id, str) or not _EXECUTION_ID.fullmatch(execution_id):
                 execution_id = None
+            emit("validate", "安全校验")
             return outputs.get("user_fields"), execution_id
         break
     if failure is not None:
@@ -136,14 +220,19 @@ def _require_supported_endpoint(url):
 def _cloud_exercises():
     """Exercises whose hints may go to the workflow; setting the switch narrows the default.
 
-    Every exercise leaves the machine by default. AGENTARTS_EXERCISES can still narrow that set,
-    and a one-exercise set keeps the documented three-field payload for older workflows.
+    All locally gradable exercises (28 by default) leave the machine unless narrowed via
+    AGENTARTS_EXERCISES (or set to 'all' / '*'). A one-exercise set keeps the documented
+    three-field payload for older workflows.
     """
-    names = {name.strip() for name in os.environ.get("AGENTARTS_EXERCISES", "").split(",") if name.strip()}
-    return None if names - set(EXERCISES) else (names or _DEFAULT_CLOUD_EXERCISES)
+    local_ids = _local_exercises()
+    raw = os.environ.get("AGENTARTS_EXERCISES", "").strip()
+    if not raw or raw.lower() in ("all", "*"):
+        return local_ids
+    names = {name.strip() for name in raw.split(",") if name.strip()}
+    return None if names - local_ids else (names or local_ids)
 
 
-def _invoke(url, api_key, request_id, title, evidence, level, exercise_id=None):
+def _invoke(url, api_key, request_id, title, evidence, level, exercise_id=None, on_progress=None):
     _require_supported_endpoint(url)
     inputs = {
         "exercise_title": title,
@@ -166,7 +255,7 @@ def _invoke(url, api_key, request_id, title, evidence, level, exercise_id=None):
     }, method="POST")
     deadline = time.monotonic() + _TIMEOUT
     with _OPENER.open(request, timeout=_TIMEOUT) as response:
-        return _workflow_result(response, deadline)
+        return _workflow_result(response, deadline, on_progress=on_progress)
 
 
 def evidence_payload(result):
@@ -178,10 +267,19 @@ def evidence_payload(result):
     return evidence
 
 
-def get_hint(exercise_id, result, level):
+def get_hint(exercise_id, result, level, on_progress=None):
     """Select a hint for an already validated failing submission."""
     start = time.monotonic()
     request_id = uuid4().hex
+
+    def emit(step, label):
+        if on_progress is not None:
+            try:
+                on_progress(step, label, round((time.monotonic() - start) * 1000))
+            except Exception:
+                pass
+
+    emit("extract", "提取证据")
     failed = [case for case in result["cases"] if case["status"] != "passed"]
     evidence = evidence_payload(result)
     reply = {
@@ -219,27 +317,39 @@ def get_hint(exercise_id, result, level):
                     reason = None
                 else:
                     reason = status
-                reply.update(fallback_reason=reason)
+                elapsed_ms = round((time.monotonic() - start) * 1000)
+                reply.update(fallback_reason=reason, elapsed_ms=elapsed_ms)
                 reply.setdefault("execution_id", None)
-                _LOG.info(json.dumps({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                emit("validate", "安全校验")
+                log_entry = {
+                    "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "request_id": request_id, "source": reply["source"],
-                    "elapsed_ms": round((time.monotonic() - start) * 1000),
+                    "exercise_id": exercise_id, "level": level,
+                    "elapsed_ms": elapsed_ms,
                     "fallback_reason": reason, "execution_id": reply["execution_id"],
-                    "cache_hit": status == "cached"}))
+                    "cache_hit": status == "cached",
+                }
+                _record_trace(log_entry)
+                _LOG.info(json.dumps(log_entry))
                 return reply
         try:
+            emit("diagnose", "云端诊断")
             if provider == "tencent":
                 fields, execution_id = invoke_tencent(
                     _OPENER, url, api_key, model, request_id, EXERCISES[exercise_id]["title"],
                     evidence, level, exercise_id, _TIMEOUT)
+                emit("hint", "教学提示")
             elif provider == "deepseek":
                 fields, execution_id = invoke_deepseek(
                     _OPENER, url, api_key, model, request_id, EXERCISES[exercise_id]["title"],
                     evidence, level, exercise_id, _TIMEOUT)
+                emit("hint", "教学提示")
             else:
                 fields, execution_id = _invoke(url, api_key, request_id, EXERCISES[exercise_id]["title"],
                                            evidence, level,
-                                           exercise_id if len(cloud) > 1 else None)
+                                           exercise_id if len(cloud) > 1 else None,
+                                           on_progress=lambda s, l: emit(s, l))
+            emit("validate", "安全校验")
             hint = fields.get("hint") if isinstance(fields, dict) else None
             case_id = fields.get("case_id") if isinstance(fields, dict) else None
             if (isinstance(hint, str) and 0 < len(hint.strip()) <= _MAX_HINT_LENGTH and len(hint.strip().splitlines()) == 1
@@ -269,13 +379,20 @@ def get_hint(exercise_id, result, level):
             if guard is not None:
                 guard.finish(key, {"hint": reply["hint"], "case_id": reply["case_id"],
                     "source": reply["source"], "execution_id": execution_id} if reason is None else None)
+    else:
+        emit("validate", "安全校验")
+    elapsed_ms = round((time.monotonic() - start) * 1000)
     reply["fallback_reason"] = reason
     reply["execution_id"] = execution_id
-    _LOG.info(json.dumps({
+    reply["elapsed_ms"] = elapsed_ms
+    log_entry = {
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "request_id": request_id, "source": reply["source"],
-        "elapsed_ms": round((time.monotonic() - start) * 1000),
+        "exercise_id": exercise_id, "level": level,
+        "elapsed_ms": elapsed_ms,
         "fallback_reason": reason, "execution_id": execution_id,
         "cloud_error_code": reply.get("cloud_error_code"), "failed_node_id": reply.get("failed_node_id"),
-    }))
+    }
+    _record_trace(log_entry)
+    _LOG.info(json.dumps(log_entry))
     return reply
